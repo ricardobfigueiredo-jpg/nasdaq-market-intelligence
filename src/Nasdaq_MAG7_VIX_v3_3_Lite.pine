@@ -1,0 +1,696 @@
+//@version=6
+indicator("Nasdaq Liquidity + MAG7 + VIX Exhaustion [v3.3 Lite]", shorttitle = "NQ MAG7 VIX v3.3", overlay = true, max_labels_count = 500)
+
+// ============================================================================
+// 00 | FILTERS -- independent from DISPLAY settings
+// ============================================================================
+string gFilter = "00 | FILTERS"
+bool requireVixRetraction = input.bool(false, "Require VIX Retraction Confirmation", group = gFilter, tooltip = "LONG: requires a completed positive VIX spike followed by a configurable retraction. SHORT: requires VIX expansion above the positive threshold. The asymmetric rule is intentional.")
+bool requireMag7 = input.bool(true, "Require MAG7 Confirmation", group = gFilter)
+bool requireWeak = input.bool(false, "Require Weak Confirmation", group = gFilter, tooltip = "Requires a rejection wick and relative volume at the liquidity sweep. LONG uses lower wick; SHORT uses upper wick.")
+bool requireInverseVix = input.bool(false, "Require Inverse VIX Direction", group = gFilter, tooltip = "LONG requires falling volatility on the current bar; SHORT requires rising volatility. Independent from the spike/retraction filter.")
+bool requireStructure = input.bool(false, "Require Microstructure Break", group = gFilter, tooltip = "LONG must close above the previous N-bar high; SHORT below the previous N-bar low. The break can occur within the confirmation window.")
+
+// ============================================================================
+// 01 | DISPLAY
+// ============================================================================
+string gDisplay = "01 | DISPLAY"
+string dashboardPosition = input.string("Top Right", "Dashboard", options = ["Top Right", "Top Left", "Top Center", "Middle Right", "Middle Left", "Middle Center", "Bottom Right", "Bottom Left", "Bottom Center", "None"], group = gDisplay)
+string dashboardSize = input.string("Small", "Dashboard text size", options = ["Tiny", "Small", "Normal", "Large"], group = gDisplay)
+string dashText = dashboardSize == "Tiny" ? size.tiny : dashboardSize == "Small" ? size.small : dashboardSize == "Large" ? size.large : size.normal
+bool showLines = input.bool(true, "Show Lines?", group = gDisplay, tooltip = "Master visibility for PDH/PDL and all moving bands. Does not affect calculations, labels, or alerts.")
+bool showSignals = input.bool(true, "Show Signals?", group = gDisplay, tooltip = "Master visibility for BUY/SELL, liquidity sweep, and VIX peak labels. Does not affect signal calculations or alerts.")
+int globalTransparency = input.int(35, "Global Plot Transparency (%)", minval = 0, maxval = 100, step = 5, group = gDisplay, tooltip = "0 = opaque; 100 = invisible. Applies to lines, signal labels, marker colors, and dashboard background. Text remains legible.")
+bool showPD = input.bool(true, "Show Previous Day High / Low", group = gDisplay)
+bool showSweeps = input.bool(true, "Show Liquidity Sweep Markers", group = gDisplay)
+bool showVixPeaks = input.bool(true, "Show One Label Per VIX Peak", group = gDisplay)
+bool showVixData = input.bool(true, "Show VIX Values In Data Window", group = gDisplay)
+bool showMagData = input.bool(true, "Show MAG7 Values In Data Window", group = gDisplay)
+bool highlightEntries = input.bool(false, "Highlight Signal Candles", group = gDisplay)
+
+// ============================================================================
+// 02 | VIX / VXN
+// ============================================================================
+string gVix = "02 | VIX CONFIG"
+string vixSymbol = input.symbol("CBOE:VIX", "Ticker", group = gVix)
+int contextHistory = input.int(12000, "External history (bars)", minval = 1000, maxval = 100000, group = gVix, tooltip = "Limits external history to reduce memory. Older chart bars may have no confirmation data.")
+string dailyBase = input.string("Session open", "Daily return reference", options = ["Session open", "Previous daily close"], group = gVix)
+float vixSpikePercent = input.float(10.0, "VIX Positive Spike Threshold (%)", minval = 0.1, step = 0.5, group = gVix)
+float vixRetractionPercent = input.float(25.0, "Retraction From Spike Amplitude (%)", minval = 1.0, maxval = 100.0, step = 5.0, group = gVix, tooltip = "E.g. VIX change peaks at +20% and falls to +15%: 25% retraction of the +20 percentage-point amplitude.")
+float vixResetPercent = input.float(3.0, "Re-arm New Spike When VIX Change <= (%)", minval = -100.0, step = 0.5, group = gVix, tooltip = "After a peak is confirmed, the spike detector cannot start another episode until VIX change returns to or below this level.")
+int vixConfirmationBars = input.int(10, "Max Bars After VIX Retraction For LONG", minval = 0, maxval = 200, group = gVix)
+int vixMaxSpikeBars = input.int(100, "Max Spike Duration (Bars)", minval = 2, maxval = 2000, group = gVix)
+
+// ============================================================================
+// 03 | MAG7
+// ============================================================================
+string gMag = "03 | MAG7 CONFIG"
+int minimumAligned = input.int(5, "Minimum Aligned Tickers", minval = 1, maxval = 7, group = gMag)
+float minMagReturn = input.float(0.15, "Minimum Absolute Weighted Daily Return (%)", minval = 0.0, step = 0.01, group = gMag)
+string magA = input.symbol("NASDAQ:AAPL", "Ticker 1 - Apple", group = gMag)
+string magM = input.symbol("NASDAQ:MSFT", "Ticker 2 - Microsoft", group = gMag)
+string magN = input.symbol("NASDAQ:NVDA", "Ticker 3 - Nvidia", group = gMag)
+string magZ = input.symbol("NASDAQ:AMZN", "Ticker 4 - Amazon", group = gMag)
+string magG = input.symbol("NASDAQ:GOOGL", "Ticker 5 - Alphabet", group = gMag)
+string magF = input.symbol("NASDAQ:META", "Ticker 6 - Meta", group = gMag)
+string magT = input.symbol("NASDAQ:TSLA", "Ticker 7 - Tesla", group = gMag)
+
+// QQQ allocation snapshot 2026-12-15 (Invesco); editable proxy for NDX.
+string magC = input.symbol("NASDAQ:GOOG", "Alphabet Class C", group = gMag)
+float wA = input.float(8.57, "Weight A (%)", minval = 0.01, group = gMag)
+float wM = input.float(5.62, "Weight M (%)", minval = 0.01, group = gMag)
+float wN = input.float(5.16, "Weight N (%)", minval = 0.01, group = gMag)
+float wZ = input.float(4.85, "Weight Z (%)", minval = 0.01, group = gMag)
+float wG = input.float(2.76, "Weight G (%)", minval = 0.01, group = gMag)
+float wC = input.float(2.57, "Weight C (%)", minval = 0.01, group = gMag)
+float wF = input.float(3.51, "Weight F (%)", minval = 0.01, group = gMag)
+float wT = input.float(3.45, "Weight T (%)", minval = 0.01, group = gMag)
+string gOther = "03B | OTHERS"
+float otherMinWeight = input.float(2.0, "Minimum individual index weight (%)", minval = 1.0, group = gOther)
+float otherMinImpact = input.float(15.0, "Minimum share of tracked absolute impact (%)", minval = 0, maxval = 100, group = gOther)
+float otherMinReturn = input.float(0.30, "Minimum absolute weighted daily return (%)", minval = 0, group = gOther)
+float otherMinContribution = input.float(0.05, "Minimum absolute index contribution (pp)", minval = 0, group = gOther)
+bool useOthers = input.bool(true, "Significant OTHERS veto opposing signals", group = gOther)
+string oMU = input.symbol("NASDAQ:MU", "MU", group = gOther, inline = "MU")
+float owMU = input.float(4.15, "Weight %", minval = 0, group = gOther, inline = "MU")
+string oAMD = input.symbol("NASDAQ:AMD", "AMD", group = gOther, inline = "AMD")
+float owAMD = input.float(3.36, "Weight %", minval = 0, group = gOther, inline = "AMD")
+string oSPCX = input.symbol("NASDAQ:SPCX", "SPCX", group = gOther, inline = "SPCX")
+float owSPCX = input.float(3.17, "Weight %", minval = 0, group = gOther, inline = "SPCX")
+string oAVGO = input.symbol("NASDAQ:AVGO", "AVGO", group = gOther, inline = "AVGO")
+float owAVGO = input.float(2.98, "Weight %", minval = 0, group = gOther, inline = "AVGO")
+string oWMT = input.symbol("NASDAQ:WMT", "WMT", group = gOther, inline = "WMT")
+float owWMT = input.float(2.9, "Weight %", minval = 0, group = gOther, inline = "WMT")
+string oCSCO = input.symbol("NASDAQ:CSCO", "CSCO", group = gOther, inline = "CSCO")
+float owCSCO = input.float(2.31, "Weight %", minval = 0, group = gOther, inline = "CSCO")
+string oCOST = input.symbol("NASDAQ:COST", "COST", group = gOther, inline = "COST")
+float owCOST = input.float(2.22, "Weight %", minval = 0, group = gOther, inline = "COST")
+string oPLTR = input.symbol("NASDAQ:PLTR", "PLTR", group = gOther, inline = "PLTR")
+float owPLTR = input.float(2.03, "Weight %", minval = 0, group = gOther, inline = "PLTR")
+string oPANW = input.symbol("NASDAQ:PANW", "PANW", group = gOther, inline = "PANW")
+float owPANW = input.float(1.77, "Weight %", minval = 0, group = gOther, inline = "PANW")
+string oINTC = input.symbol("NASDAQ:INTC", "INTC", group = gOther, inline = "INTC")
+float owINTC = input.float(1.33, "Weight %", minval = 0, group = gOther, inline = "INTC")
+string oAMGN = input.symbol("NASDAQ:AMGN", "AMGN", group = gOther, inline = "AMGN")
+float owAMGN = input.float(1.24, "Weight %", minval = 0, group = gOther, inline = "AMGN")
+string oNFLX = input.symbol("NASDAQ:NFLX", "NFLX", group = gOther, inline = "NFLX")
+float owNFLX = input.float(1.21, "Weight %", minval = 0, group = gOther, inline = "NFLX")
+string oCRWD = input.symbol("NASDAQ:CRWD", "CRWD", group = gOther, inline = "CRWD")
+float owCRWD = input.float(1.17, "Weight %", minval = 0, group = gOther, inline = "CRWD")
+string oTXN = input.symbol("NASDAQ:TXN", "TXN", group = gOther, inline = "TXN")
+float owTXN = input.float(1.17, "Weight %", minval = 0, group = gOther, inline = "TXN")
+string oAMAT = input.symbol("NASDAQ:AMAT", "AMAT", group = gOther, inline = "AMAT")
+float owAMAT = input.float(1.14, "Weight %", minval = 0, group = gOther, inline = "AMAT")
+string oLIN = input.symbol("NASDAQ:LIN", "LIN", group = gOther, inline = "LIN")
+float owLIN = input.float(1.12, "Weight %", minval = 0, group = gOther, inline = "LIN")
+string oLRCX = input.symbol("NASDAQ:LRCX", "LRCX", group = gOther, inline = "LRCX")
+float owLRCX = input.float(1.06, "Weight %", minval = 0, group = gOther, inline = "LRCX")
+string oSHOP = input.symbol("NASDAQ:SHOP", "SHOP", group = gOther, inline = "SHOP")
+float owSHOP = input.float(1.01, "Weight %", minval = 0, group = gOther, inline = "SHOP")
+
+// ============================================================================
+// 04 | BAND 1 / 2 / 3
+// ============================================================================
+string gBands = "04 | BANDS"
+bool band1Enabled = input.bool(true, "Enable Band 1", group = gBands)
+string band1Method = input.string("EMA", "Band 1 MA Type", options = ["EMA", "SMA", "WMA", "RMA", "VWMA", "HMA"], group = gBands)
+int band1Length = input.int(20, "Band 1 Length", minval = 1, maxval = 2000, group = gBands)
+float band1Distance = input.float(0.15, "Band 1 +/- Distance From MA (%)", minval = 0.0, step = 0.05, group = gBands)
+bool band1Center = input.bool(true, "Band 1 Show Center MA", group = gBands)
+
+bool band2Enabled = input.bool(false, "Enable Band 2", group = gBands)
+string band2Method = input.string("SMA", "Band 2 MA Type", options = ["EMA", "SMA", "WMA", "RMA", "VWMA", "HMA"], group = gBands)
+int band2Length = input.int(50, "Band 2 Length", minval = 1, maxval = 2000, group = gBands)
+float band2Distance = input.float(0.30, "Band 2 +/- Distance From MA (%)", minval = 0.0, step = 0.05, group = gBands)
+bool band2Center = input.bool(false, "Band 2 Show Center MA", group = gBands)
+
+bool band3Enabled = input.bool(false, "Enable Band 3", group = gBands)
+string band3Method = input.string("VWMA", "Band 3 MA Type", options = ["EMA", "SMA", "WMA", "RMA", "VWMA", "HMA"], group = gBands)
+int band3Length = input.int(200, "Band 3 Length", minval = 1, maxval = 2000, group = gBands)
+float band3Distance = input.float(0.50, "Band 3 +/- Distance From MA (%)", minval = 0.0, step = 0.05, group = gBands)
+bool band3Center = input.bool(false, "Band 3 Show Center MA", group = gBands)
+
+// ============================================================================
+// 05 | LIQUIDITY / WEAKNESS / STRUCTURE
+// ============================================================================
+string gLogic = "05 | SETUP & WEAKNESS CONFIG"
+int setupWindow = input.int(7, "Confirmation Window After Sweep (Bars)", minval = 0, maxval = 100, group = gLogic)
+bool oneSignalPerSide = input.bool(true, "One Signal Per Side Per Day", group = gLogic)
+float minWickPercent = input.float(60.0, "Weakness: Minimum Rejection Wick (%)", minval = 0.0, maxval = 100.0, step = 5.0, group = gLogic)
+float minRelativeVolume = input.float(1.5, "Weakness: Minimum Relative Volume (x)", minval = 0.0, step = 0.1, group = gLogic)
+int relativeVolumeLength = input.int(20, "Weakness: Relative Volume Baseline Bars", minval = 2, maxval = 500, group = gLogic)
+int structureLength = input.int(3, "Microstructure Break Lookback (Bars)", minval = 1, maxval = 100, group = gLogic)
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+f_pct(float val, float ref) =>
+    na(val) or na(ref) or ref == 0.0 ? na : (val / ref - 1.0) * 100.0
+
+f_signed(float val) =>
+    na(val) ? "N/A" : (val > 0 ? "+" : "") + str.tostring(val, "#.##")
+
+// Regular-session cumulative values, evaluated in the requested symbol context.
+f_session() =>
+    bool first = session.isfirstbar_regular
+    var float op = na
+    var float hi = na
+    var float last = na
+    var float prev = na
+    var int day = na
+    if first
+        prev := last
+        op := open
+        hi := high
+        day := time("D")
+    if session.ismarket and not na(op)
+        hi := math.max(hi, high)
+        last := close
+    [last, op, hi, prev, day]
+
+f_daily(string symbol) =>
+    [px, op, hi, prev, day] = request.security(ticker.modify(symbol, session = session.regular), "1", f_session(), calc_bars_count = contextHistory, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+    float ref = dailyBase == "Session open" ? op : prev
+    bool fresh = not na(day) and year(day, "America/New_York") == year(time, "America/New_York") and month(day, "America/New_York") == month(time, "America/New_York") and dayofmonth(day, "America/New_York") == dayofmonth(time, "America/New_York")
+    [fresh ? px : na, fresh ? f_pct(px, ref) : na, fresh ? f_pct(hi, ref) : na, fresh ? hi : na]
+
+// Stock returns need only a return and date per chart bar. Compute the session
+// reference in the external context, not a five-element tuple per stock.
+f_stockSessionReturn() =>
+    var float sessionOpen = na
+    var float previousClose = na
+    var float lastClose = na
+    if session.isfirstbar_regular
+        sessionOpen := open
+        previousClose := lastClose
+    if session.ismarket
+        lastClose := close
+    f_pct(lastClose, dailyBase == "Session open" ? sessionOpen : previousClose)
+
+f_magReturn(string symbol) =>
+    [ret, day] = request.security(ticker.modify(symbol, session = session.regular), timeframe.period, [f_stockSessionReturn(), time("D")], calc_bars_count = math.min(contextHistory, 3000), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+    bool fresh = not na(day) and year(day, "America/New_York") == year(time, "America/New_York") and month(day, "America/New_York") == month(time, "America/New_York") and dayofmonth(day, "America/New_York") == dayofmonth(time, "America/New_York")
+    fresh ? ret : na
+
+f_ma(float src, int len, string method) =>
+    switch method
+        "EMA" => ta.ema(src, len)
+        "SMA" => ta.sma(src, len)
+        "WMA" => ta.wma(src, len)
+        "RMA" => ta.rma(src, len)
+        "VWMA" => ta.vwma(src, len)
+        => ta.hma(src, len)
+
+f_dashPos(string choice) =>
+    switch choice
+        "Top Left" => position.top_left
+        "Top Center" => position.top_center
+        "Middle Right" => position.middle_right
+        "Middle Left" => position.middle_left
+        "Middle Center" => position.middle_center
+        "Bottom Right" => position.bottom_right
+        "Bottom Left" => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        => position.top_right
+
+f_filter(bool enabled, bool valid, bool result) =>
+    not enabled ? "OFF" : not valid ? "NO DATA" : result ? "PASS" : "WAIT"
+
+// ============================================================================
+// PREVIOUS COMPLETED DAILY CANDLE. The chart exchange/session defines "day".
+// ============================================================================
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+bool isIntraday = timeframe.isintraday
+bool dailyReset = ta.change(dayofmonth(time, "America/New_York")) != 0
+bool pdReady = isIntraday and not na(pdh) and not na(pdl)
+bool sweepLow = pdReady and low < pdl and close > pdl
+bool sweepHigh = pdReady and high > pdh and close < pdh
+
+plot(showLines and showPD and pdReady ? pdh : na, "Previous Day High", color = color.new(color.red, globalTransparency), linewidth = 2, style = plot.style_stepline)
+plot(showLines and showPD and pdReady ? pdl : na, "Previous Day Low", color = color.new(color.lime, globalTransparency), linewidth = 2, style = plot.style_stepline)
+
+// ============================================================================
+// VIX: fixed one-minute regular-session cumulative context.
+// Optional previous close uses the last observed regular-session minute.
+// ============================================================================
+[vixNow, vixChange, vixDayPeak, vixDayHigh] = f_daily(vixSymbol)
+bool vixValid = not na(vixChange) and not na(vixChange[1]) and not dailyReset
+bool vixFalling = vixValid and vixNow < vixNow[1]
+bool vixRising = vixValid and vixNow > vixNow[1]
+bool positiveSpike = not na(vixChange) and vixChange >= vixSpikePercent
+
+// Stateful, ONE LABEL PER SPIKE EPISODE. The label starts on the first
+// qualifying spike bar and moves when a NEW VIX peak occurs. In realtime it
+// is provisional until the episode finishes; it is not a buy/sell signal.
+var bool vixTracking = false
+var bool vixArmed = true
+var float vixPeakChange = na
+var int vixPeakBar = na
+var float vixPeakChartHigh = na
+var int vixSpikeStartBar = na
+var int lastRetractionBar = na
+var float lastRetractionPeak = na
+var label activePeakLabel = na
+bool vixRetractionEvent = false
+bool vixExpansion = vixValid and positiveSpike and vixRising
+
+if dailyReset
+    vixTracking := false
+    vixArmed := true
+    vixPeakChange := na
+    vixPeakBar := na
+    vixPeakChartHigh := na
+    vixSpikeStartBar := na
+    lastRetractionBar := na
+    lastRetractionPeak := na
+    activePeakLabel := na
+
+if barstate.isconfirmed and isIntraday
+    // The effective reset always stays below the spike threshold, even if
+    // the user configures an inconsistent reset level.
+    float effectiveReset = math.min(vixResetPercent, vixSpikePercent - 0.1)
+    if not vixTracking and not na(vixChange) and vixChange <= effectiveReset
+        vixArmed := true
+        vixTracking := false
+    if vixArmed and not vixTracking and positiveSpike
+        vixTracking := true
+        vixArmed := false
+        vixSpikeStartBar := bar_index
+        vixPeakBar := bar_index
+        vixPeakChange := vixChange
+        vixPeakChartHigh := high
+        if showSignals and showVixPeaks
+            activePeakLabel := label.new(vixPeakBar, vixPeakChartHigh, "VIX " + f_signed(vixPeakChange) + "%", style = label.style_label_down, color = color.new(color.orange, globalTransparency), textcolor = color.white, size = size.tiny, tooltip = "Episode peak: updates if VIX makes a higher change before the detector resets. This label is NOT a confirmed reversal entry.")
+    if vixTracking and not na(vixChange)
+        if vixChange > vixPeakChange
+            vixPeakChange := vixChange
+            vixPeakBar := bar_index
+            vixPeakChartHigh := high
+            if showSignals and showVixPeaks and not na(activePeakLabel)
+                label.set_x(activePeakLabel, vixPeakBar)
+                label.set_y(activePeakLabel, vixPeakChartHigh)
+                label.set_text(activePeakLabel, "VIX " + f_signed(vixPeakChange) + "%")
+        float excursion = math.max(vixPeakChange, 0.0)
+        float retraction = excursion > 0.0 ? (vixPeakChange - vixChange) / excursion * 100.0 : 0.0
+        bool expired = bar_index - vixSpikeStartBar > vixMaxSpikeBars
+        if retraction >= vixRetractionPercent and bar_index > vixPeakBar
+            vixRetractionEvent := true
+            lastRetractionBar := bar_index
+            lastRetractionPeak := vixPeakChange
+            vixTracking := false
+        else if expired
+            vixTracking := false
+
+bool recentVixRetraction = not na(lastRetractionBar) and bar_index - lastRetractionBar <= vixConfirmationBars
+plot(showVixData ? vixNow : na, "VIX / VXN value", display = display.data_window)
+plot(showVixData ? vixDayPeak : na, "VIX session peak (%)", display = display.data_window)
+plot(showVixData ? vixChange : na, "VIX / VXN change (%)", display = display.data_window)
+plot(showVixData and not na(vixPeakChange) ? vixPeakChange : na, "VIX episode peak change (%)", display = display.data_window)
+
+// ============================================================================
+// MAG7: session returns weighted by editable QQQ allocation. This is NOT
+// exchange-order-flow or an exact official NDX contribution calculation.
+// ============================================================================
+float rA = f_magReturn(magA)
+float rM = f_magReturn(magM)
+float rN = f_magReturn(magN)
+float rZ = f_magReturn(magZ)
+float rGA = f_magReturn(magG)
+float rGC = f_magReturn(magC)
+float rG = (rGA * wG + rGC * wC) / (wG + wC)
+float rF = f_magReturn(magF)
+float rT = f_magReturn(magT)
+bool magValid = not na(rA) and not na(rM) and not na(rN) and not na(rZ) and not na(rG) and not na(rF) and not na(rT)
+int magUp = (not na(rA) and rA > 0 ? 1 : 0) + (not na(rM) and rM > 0 ? 1 : 0) + (not na(rN) and rN > 0 ? 1 : 0) + (not na(rZ) and rZ > 0 ? 1 : 0) + (not na(rG) and rG > 0 ? 1 : 0) + (not na(rF) and rF > 0 ? 1 : 0) + (not na(rT) and rT > 0 ? 1 : 0)
+int magDown = (not na(rA) and rA < 0 ? 1 : 0) + (not na(rM) and rM < 0 ? 1 : 0) + (not na(rN) and rN < 0 ? 1 : 0) + (not na(rZ) and rZ < 0 ? 1 : 0) + (not na(rG) and rG < 0 ? 1 : 0) + (not na(rF) and rF < 0 ? 1 : 0) + (not na(rT) and rT < 0 ? 1 : 0)
+float magWeight = wA+wM+wN+wZ+wG+wC+wF+wT
+float magContribution = magValid ? (rA*wA+rM*wM+rN*wN+rZ*wZ+rGA*wG+rGC*wC+rF*wF+rT*wT)/100 : na
+float magMean = magContribution * 100 / magWeight
+float magGross = (math.abs(rA*wA)+math.abs(rM*wM)+math.abs(rN*wN)+math.abs(rZ*wZ)+math.abs(rGA*wG)+math.abs(rGC*wC)+math.abs(rF*wF)+math.abs(rT*wT))/100
+bool magBull = magValid and magUp >= minimumAligned and magMean > minMagReturn
+bool magBear = magValid and magDown >= minimumAligned and magMean < -minMagReturn
+plot(showMagData ? magMean : na, "MAG7 weighted daily return (%)", display = display.data_window)
+plot(showMagData ? magUp : na, "MAG7 rising tickers", display = display.data_window)
+plot(showMagData ? magDown : na, "MAG7 falling tickers", display = display.data_window)
+
+// OTHERS: eligible by weight, then gate by net contribution and relative impact.
+float otherWeight = 0.0
+float otherNet = 0.0
+float otherGross = 0.0
+int otherUp = 0
+int otherDown = 0
+int otherCount = 0
+int otherMissing = 0
+if owMU >= otherMinWeight
+    float rr = f_magReturn(oMU)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owMU
+        otherNet += rr * owMU / 100
+        otherGross += math.abs(rr * owMU / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owAMD >= otherMinWeight
+    float rr = f_magReturn(oAMD)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owAMD
+        otherNet += rr * owAMD / 100
+        otherGross += math.abs(rr * owAMD / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owSPCX >= otherMinWeight
+    float rr = f_magReturn(oSPCX)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owSPCX
+        otherNet += rr * owSPCX / 100
+        otherGross += math.abs(rr * owSPCX / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owAVGO >= otherMinWeight
+    float rr = f_magReturn(oAVGO)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owAVGO
+        otherNet += rr * owAVGO / 100
+        otherGross += math.abs(rr * owAVGO / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owWMT >= otherMinWeight
+    float rr = f_magReturn(oWMT)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owWMT
+        otherNet += rr * owWMT / 100
+        otherGross += math.abs(rr * owWMT / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owCSCO >= otherMinWeight
+    float rr = f_magReturn(oCSCO)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owCSCO
+        otherNet += rr * owCSCO / 100
+        otherGross += math.abs(rr * owCSCO / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owCOST >= otherMinWeight
+    float rr = f_magReturn(oCOST)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owCOST
+        otherNet += rr * owCOST / 100
+        otherGross += math.abs(rr * owCOST / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owPLTR >= otherMinWeight
+    float rr = f_magReturn(oPLTR)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owPLTR
+        otherNet += rr * owPLTR / 100
+        otherGross += math.abs(rr * owPLTR / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owPANW >= otherMinWeight
+    float rr = f_magReturn(oPANW)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owPANW
+        otherNet += rr * owPANW / 100
+        otherGross += math.abs(rr * owPANW / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owINTC >= otherMinWeight
+    float rr = f_magReturn(oINTC)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owINTC
+        otherNet += rr * owINTC / 100
+        otherGross += math.abs(rr * owINTC / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owAMGN >= otherMinWeight
+    float rr = f_magReturn(oAMGN)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owAMGN
+        otherNet += rr * owAMGN / 100
+        otherGross += math.abs(rr * owAMGN / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owNFLX >= otherMinWeight
+    float rr = f_magReturn(oNFLX)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owNFLX
+        otherNet += rr * owNFLX / 100
+        otherGross += math.abs(rr * owNFLX / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owCRWD >= otherMinWeight
+    float rr = f_magReturn(oCRWD)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owCRWD
+        otherNet += rr * owCRWD / 100
+        otherGross += math.abs(rr * owCRWD / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owTXN >= otherMinWeight
+    float rr = f_magReturn(oTXN)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owTXN
+        otherNet += rr * owTXN / 100
+        otherGross += math.abs(rr * owTXN / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owAMAT >= otherMinWeight
+    float rr = f_magReturn(oAMAT)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owAMAT
+        otherNet += rr * owAMAT / 100
+        otherGross += math.abs(rr * owAMAT / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owLIN >= otherMinWeight
+    float rr = f_magReturn(oLIN)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owLIN
+        otherNet += rr * owLIN / 100
+        otherGross += math.abs(rr * owLIN / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owLRCX >= otherMinWeight
+    float rr = f_magReturn(oLRCX)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owLRCX
+        otherNet += rr * owLRCX / 100
+        otherGross += math.abs(rr * owLRCX / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+if owSHOP >= otherMinWeight
+    float rr = f_magReturn(oSHOP)
+    otherCount += 1
+    if na(rr)
+        otherMissing += 1
+    else
+        otherWeight += owSHOP
+        otherNet += rr * owSHOP / 100
+        otherGross += math.abs(rr * owSHOP / 100)
+        otherUp += rr > 0 ? 1 : 0
+        otherDown += rr < 0 ? 1 : 0
+float otherMean = otherWeight > 0 and otherMissing == 0 ? otherNet * 100 / otherWeight : na
+float otherImpact = magValid and otherMissing == 0 and magGross + otherGross > 0 ? math.abs(otherNet) / (magGross + otherGross) * 100 : na
+float magImpact = magValid and otherMissing == 0 and magGross + otherGross > 0 ? math.abs(magContribution) / (magGross + otherGross) * 100 : na
+bool otherSignificant = not na(otherImpact) and not na(otherMean) and otherImpact >= otherMinImpact and math.abs(otherMean) >= otherMinReturn and math.abs(otherNet) >= otherMinContribution
+bool otherLongOK = not useOthers or not otherSignificant or otherNet >= 0
+bool otherShortOK = not useOthers or not otherSignificant or otherNet <= 0
+plot(showMagData ? magContribution : na, "MAG7 index contribution (pp)", display = display.data_window)
+plot(showMagData and otherMissing == 0 and otherCount > 0 ? otherNet : na, "OTHERS index contribution (pp)", display = display.data_window)
+
+// ============================================================================
+// WEAKNESS: wick percentage and relative volume measured ON THE SWEEP BAR.
+// Volume baseline excludes the current bar. This is a proxy, NOT proof of
+// absorption or institutional order flow.
+// ============================================================================
+float candleRange = high - low
+float lowerWickPct = candleRange > 0.0 ? (math.min(open, close) - low) / candleRange * 100.0 : na
+float upperWickPct = candleRange > 0.0 ? (high - math.max(open, close)) / candleRange * 100.0 : na
+float volumeBaseline = ta.sma(volume, relativeVolumeLength)[1]
+float rvol = not na(volumeBaseline) and volumeBaseline > 0 and not na(volume) ? volume / volumeBaseline : na
+bool weakLongAtSweep = not na(lowerWickPct) and lowerWickPct >= minWickPercent and not na(rvol) and rvol >= minRelativeVolume
+bool weakShortAtSweep = not na(upperWickPct) and upperWickPct >= minWickPercent and not na(rvol) and rvol >= minRelativeVolume
+float structureHigh = ta.highest(high, structureLength)[1]
+float structureLow = ta.lowest(low, structureLength)[1]
+bool structureLong = not na(structureHigh) and close > structureHigh
+bool structureShort = not na(structureLow) and close < structureLow
+plot(rvol, "Relative Volume (x)", display = display.data_window)
+plot(lowerWickPct, "Lower wick (% of candle)", display = display.data_window)
+plot(upperWickPct, "Upper wick (% of candle)", display = display.data_window)
+
+// ============================================================================
+// SETUP WINDOW: a PDH/PDL sweep arms a candidate; filter confirmation may
+// arrive on the sweep candle OR within N subsequent completed chart candles.
+// ============================================================================
+var int armedLongBar = na
+var int armedShortBar = na
+var bool armedLongWeak = false
+var bool armedShortWeak = false
+var bool longAlready = false
+var bool shortAlready = false
+if dailyReset
+    armedLongBar := na
+    armedShortBar := na
+    armedLongWeak := false
+    armedShortWeak := false
+    longAlready := false
+    shortAlready := false
+
+if barstate.isconfirmed and isIntraday
+    if sweepLow
+        armedLongBar := bar_index
+        armedLongWeak := weakLongAtSweep
+    if sweepHigh
+        armedShortBar := bar_index
+        armedShortWeak := weakShortAtSweep
+
+bool longWindow = not na(armedLongBar) and bar_index - armedLongBar <= setupWindow
+bool shortWindow = not na(armedShortBar) and bar_index - armedShortBar <= setupWindow
+bool longVixOK = not requireVixRetraction or recentVixRetraction
+bool shortVixOK = not requireVixRetraction or vixExpansion
+bool longInverseOK = not requireInverseVix or vixFalling
+bool shortInverseOK = not requireInverseVix or vixRising
+bool longMagOK = not requireMag7 or magBull
+bool shortMagOK = not requireMag7 or magBear
+bool longWeakOK = not requireWeak or armedLongWeak
+bool shortWeakOK = not requireWeak or armedShortWeak
+bool longStructureOK = not requireStructure or structureLong
+bool shortStructureOK = not requireStructure or structureShort
+
+bool longSignal = barstate.isconfirmed and pdReady and longWindow and close > pdl and longVixOK and longInverseOK and longMagOK and otherLongOK and longWeakOK and longStructureOK and (not oneSignalPerSide or not longAlready)
+bool shortSignal = barstate.isconfirmed and pdReady and shortWindow and close < pdh and shortVixOK and shortInverseOK and shortMagOK and otherShortOK and shortWeakOK and shortStructureOK and (not oneSignalPerSide or not shortAlready)
+
+if barstate.isconfirmed
+    if longSignal
+        longAlready := true
+        armedLongBar := na
+    if shortSignal
+        shortAlready := true
+        armedShortBar := na
+    if not longWindow
+        armedLongBar := na
+    if not shortWindow
+        armedShortBar := na
+
+plotshape(showSignals and showSweeps and sweepLow and barstate.isconfirmed, title = "PDL Sweep", style = shape.circle, location = location.belowbar, color = color.new(color.teal, globalTransparency), size = size.tiny, text = "LQ")
+plotshape(showSignals and showSweeps and sweepHigh and barstate.isconfirmed, title = "PDH Sweep", style = shape.circle, location = location.abovebar, color = color.new(color.orange, globalTransparency), size = size.tiny, text = "LQ")
+plotshape(showSignals and longSignal, title = "BUY Confirmed", style = shape.labelup, location = location.belowbar, color = color.new(color.green, globalTransparency), textcolor = color.white, text = "BUY", size = size.small)
+plotshape(showSignals and shortSignal, title = "SELL Confirmed", style = shape.labeldown, location = location.abovebar, color = color.new(color.red, globalTransparency), textcolor = color.white, text = "SELL", size = size.small)
+bgcolor(showSignals and highlightEntries and longSignal ? color.new(color.green, math.max(90, globalTransparency)) : showSignals and highlightEntries and shortSignal ? color.new(color.red, math.max(90, globalTransparency)) : na)
+
+// ============================================================================
+// THREE INDEPENDENT % ENVELOPES AROUND USER-SELECTED MOVING AVERAGES
+// ============================================================================
+float ma1 = f_ma(close, band1Length, band1Method)
+float ma2 = f_ma(close, band2Length, band2Method)
+float ma3 = f_ma(close, band3Length, band3Method)
+bool b1 = showLines and band1Enabled
+bool b2 = showLines and band2Enabled
+bool b3 = showLines and band3Enabled
+plot(b1 and band1Center ? ma1 : na, "Band 1 Center", color = color.new(color.aqua, globalTransparency), linewidth = 2)
+plot(b1 ? ma1 * (1.0 + band1Distance / 100.0) : na, "Band 1 Upper", color = color.new(color.aqua, globalTransparency))
+plot(b1 ? ma1 * (1.0 - band1Distance / 100.0) : na, "Band 1 Lower", color = color.new(color.aqua, globalTransparency))
+plot(b2 and band2Center ? ma2 : na, "Band 2 Center", color = color.new(color.fuchsia, globalTransparency), linewidth = 2)
+plot(b2 ? ma2 * (1.0 + band2Distance / 100.0) : na, "Band 2 Upper", color = color.new(color.fuchsia, globalTransparency))
+plot(b2 ? ma2 * (1.0 - band2Distance / 100.0) : na, "Band 2 Lower", color = color.new(color.fuchsia, globalTransparency))
+plot(b3 and band3Center ? ma3 : na, "Band 3 Center", color = color.new(color.yellow, globalTransparency), linewidth = 2)
+plot(b3 ? ma3 * (1.0 + band3Distance / 100.0) : na, "Band 3 Upper", color = color.new(color.yellow, globalTransparency))
+plot(b3 ? ma3 * (1.0 - band3Distance / 100.0) : na, "Band 3 Lower", color = color.new(color.yellow, globalTransparency))
+
+// ============================================================================
+// DASHBOARD: 9 placements / NONE. Filter status never depends on line/label UI.
+// ============================================================================
+var table dashboard = table.new(f_dashPos(dashboardPosition), 3, 9, border_width = 1)
+if barstate.islast
+    table.clear(dashboard, 0, 0, 2, 8)
+    if dashboardPosition != "None"
+        color tableBg = color.new(color.black, math.min(95, globalTransparency + 25))
+        color titleBg = color.new(color.black, math.min(95, globalTransparency))
+        table.cell(dashboard, 0, 0, "MODULE", text_color = color.white, bgcolor = titleBg, text_size = dashText)
+        table.cell(dashboard, 1, 0, "VALUE", text_color = color.white, bgcolor = titleBg, text_size = dashText)
+        table.cell(dashboard, 2, 0, "STATUS", text_color = color.white, bgcolor = titleBg, text_size = dashText)
+        table.cell(dashboard, 0, 1, "PDH / PDL ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "PDH / PDL = previous completed daily high / low. READY means levels are available, not an entry signal.")
+        table.cell(dashboard, 1, 1, pdReady ? str.tostring(pdh, format.mintick) + " / " + str.tostring(pdl, format.mintick) : "N/A", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "PDH / PDL = previous completed daily high / low. READY means levels are available, not an entry signal.")
+        table.cell(dashboard, 2, 1, pdReady ? "READY" : "INTRADAY", text_color = pdReady ? color.lime : color.orange, bgcolor = tableBg, text_size = dashText, tooltip = "PDH / PDL = previous completed daily high / low. READY means levels are available, not an entry signal.")
+        table.cell(dashboard, 0, 2, "VIX CHANGE ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Daily change relative to the configured reference. Current VIX level follows the percentage. SPIKE = positive threshold reached; RISING / FALLING = change versus previous chart bar, not daily direction; MONITOR = neither condition detected. Reference: " + dailyBase + "")
+        table.cell(dashboard, 1, 2, not na(vixChange) ? f_signed(vixChange) + "% / " + str.tostring(vixNow, "#.00") : "N/A", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Daily change relative to the configured reference. Current VIX level follows the percentage. SPIKE = positive threshold reached; RISING / FALLING = change versus previous chart bar, not daily direction; MONITOR = neither condition detected. Reference: " + dailyBase + "")
+        table.cell(dashboard, 2, 2, not na(vixChange) ? positiveSpike ? "SPIKE" : vixFalling ? "FALLING" : vixRising ? "RISING" : "MONITOR" : "NO DATA", text_color = positiveSpike ? color.orange : color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Daily change relative to the configured reference. Current VIX level follows the percentage. SPIKE = positive threshold reached; RISING / FALLING = change versus previous chart bar, not daily direction; MONITOR = neither condition detected. Reference: " + dailyBase + "")
+        table.cell(dashboard, 0, 3, "VIX PEAK ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Highest VIX level during the tracked session and its percentage change. FILTER OFF means retraction confirmation is disabled, not that peak tracking is disabled. PASS means a recent qualifying retraction; WAIT means none.")
+        table.cell(dashboard, 1, 3, not na(vixDayPeak) ? f_signed(vixDayPeak) + "% / " + str.tostring(vixDayHigh, "#.##") : "--", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Highest VIX level during the tracked session and its percentage change. FILTER OFF means retraction confirmation is disabled, not that peak tracking is disabled. PASS means a recent qualifying retraction; WAIT means none.")
+        table.cell(dashboard, 2, 3, not requireVixRetraction ? "FILTER OFF" : f_filter(requireVixRetraction, vixValid, recentVixRetraction), text_color = recentVixRetraction ? color.lime : color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Highest VIX level during the tracked session and its percentage change. FILTER OFF means retraction confirmation is disabled, not that peak tracking is disabled. PASS means a recent qualifying retraction; WAIT means none.")
+        table.cell(dashboard, 0, 4, "MAG7 ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Daily rising / falling company counts. Status = weighted daily return / impact. Impact = absolute net MAG7 contribution divided by gross absolute contributions of both monitored groups. Impacts may sum to less than 100% when constituents offset each other. Flat companies are not counted as up or down. Index contribution: " + f_signed(magContribution) + " pp.")
+        table.cell(dashboard, 1, 4, magValid ? str.tostring(magUp) + " UP / " + str.tostring(magDown) + " DN" : "NO DATA", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Daily rising / falling company counts. Status = weighted daily return / impact. Impact = absolute net MAG7 contribution divided by gross absolute contributions of both monitored groups. Impacts may sum to less than 100% when constituents offset each other. Flat companies are not counted as up or down. Index contribution: " + f_signed(magContribution) + " pp.")
+        table.cell(dashboard, 2, 4, (na(magMean) ? "N/A" : f_signed(magMean) + "%") + " / " + (na(magImpact) ? "N/A" : str.tostring(magImpact, "#.##") + "%"), text_color = magBull ? color.lime : magBear ? color.red : color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Daily rising / falling company counts. Status = weighted daily return / impact. Impact = absolute net MAG7 contribution divided by gross absolute contributions of both monitored groups. Impacts may sum to less than 100% when constituents offset each other. Flat companies are not counted as up or down. Index contribution: " + f_signed(magContribution) + " pp.")
+        table.cell(dashboard, 0, 5, "OTHERS ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Status = weighted daily return / impact. Index contribution: " + f_signed(otherNet) + " pp. Impact = absolute net OTHERS contribution divided by gross absolute contributions of both monitored groups. Impact: " + f_signed(otherImpact) + "% | Significant: " + (otherSignificant ? "YES" : "NO") + " | Filter enabled: " + (useOthers ? "YES" : "NO") + " . Significant opposing pressure can block an entry.")
+        table.cell(dashboard, 1, 5, otherCount == 0 ? "NONE" : otherMissing > 0 ? "MISSING " + str.tostring(otherMissing) : str.tostring(otherUp) + " UP / " + str.tostring(otherDown) + " DN", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Status = weighted daily return / impact. Index contribution: " + f_signed(otherNet) + " pp. Impact = absolute net OTHERS contribution divided by gross absolute contributions of both monitored groups. Impact: " + f_signed(otherImpact) + "% | Significant: " + (otherSignificant ? "YES" : "NO") + " | Filter enabled: " + (useOthers ? "YES" : "NO") + " . Significant opposing pressure can block an entry.")
+        table.cell(dashboard, 2, 5, otherCount == 0 or otherMissing > 0 ? "N/A" : f_signed(otherMean) + "% / " + (na(otherImpact) ? "N/A" : str.tostring(otherImpact, "#.##") + "%"), text_color = otherSignificant ? (otherNet > 0 ? color.lime : color.red) : color.white, bgcolor = tableBg, text_size = dashText, tooltip = "Status = weighted daily return / impact. Index contribution: " + f_signed(otherNet) + " pp. Impact = absolute net OTHERS contribution divided by gross absolute contributions of both monitored groups. Impact: " + f_signed(otherImpact) + "% | Significant: " + (otherSignificant ? "YES" : "NO") + " | Filter enabled: " + (useOthers ? "YES" : "NO") + " . Significant opposing pressure can block an entry.")
+        table.cell(dashboard, 0, 6, "WEAKNESS ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "RVOL = current candle volume divided by the prior average volume. 0.49x means 49% of normal volume. Weakness confirmation also requires a rejection wick on the sweep candle. OPTIONAL means this filter is disabled.")
+        table.cell(dashboard, 1, 6, "RVOL " + (na(rvol) ? "N/A" : str.tostring(rvol, "#.##") + "x"), text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "RVOL = current candle volume divided by the prior average volume. 0.49x means 49% of normal volume. Weakness confirmation also requires a rejection wick on the sweep candle. OPTIONAL means this filter is disabled.")
+        table.cell(dashboard, 2, 6, requireWeak ? "REQUIRED" : "OPTIONAL", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "RVOL = current candle volume divided by the prior average volume. 0.49x means 49% of normal volume. Weakness confirmation also requires a rejection wick on the sweep candle. OPTIONAL means this filter is disabled.")
+        table.cell(dashboard, 0, 7, "LONG FILTERS ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "WAIT SWEEP = waiting for a sweep below previous daily low and reclaim. SWEEP ARMED = confirmation window open. PASS means all enabled filters pass, not necessarily a BUY.")
+        table.cell(dashboard, 1, 7, longWindow ? "SWEEP ARMED" : "WAIT SWEEP", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "WAIT SWEEP = waiting for a sweep below previous daily low and reclaim. SWEEP ARMED = confirmation window open. PASS means all enabled filters pass, not necessarily a BUY.")
+        table.cell(dashboard, 2, 7, longVixOK and longInverseOK and longMagOK and otherLongOK and longWeakOK and longStructureOK ? "PASS" : "WAIT", text_color = longVixOK and longInverseOK and longMagOK and otherLongOK and longWeakOK and longStructureOK ? color.lime : color.orange, bgcolor = tableBg, text_size = dashText, tooltip = "WAIT SWEEP = waiting for a sweep below previous daily low and reclaim. SWEEP ARMED = confirmation window open. PASS means all enabled filters pass, not necessarily a BUY.")
+        table.cell(dashboard, 0, 8, "SHORT FILTERS ?", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "WAIT SWEEP = waiting for a sweep above previous daily high and rejection. SWEEP ARMED = confirmation window open. PASS means all enabled filters pass, not necessarily a SELL.")
+        table.cell(dashboard, 1, 8, shortWindow ? "SWEEP ARMED" : "WAIT SWEEP", text_color = color.white, bgcolor = tableBg, text_size = dashText, tooltip = "WAIT SWEEP = waiting for a sweep above previous daily high and rejection. SWEEP ARMED = confirmation window open. PASS means all enabled filters pass, not necessarily a SELL.")
+        table.cell(dashboard, 2, 8, shortVixOK and shortInverseOK and shortMagOK and otherShortOK and shortWeakOK and shortStructureOK ? "PASS" : "WAIT", text_color = shortVixOK and shortInverseOK and shortMagOK and otherShortOK and shortWeakOK and shortStructureOK ? color.lime : color.orange, bgcolor = tableBg, text_size = dashText, tooltip = "WAIT SWEEP = waiting for a sweep above previous daily high and rejection. SWEEP ARMED = confirmation window open. PASS means all enabled filters pass, not necessarily a SELL.")
+
+
+// ============================================================================
+// ALERT CONDITIONS: computed regardless of visibility selections.
+// ============================================================================
+alertcondition(longSignal, title = "BUY: liquidity sweep + enabled filters", message = "BUY confirmed on {{ticker}} {{interval}} close={{close}}")
+alertcondition(shortSignal, title = "SELL: liquidity sweep + enabled filters", message = "SELL confirmed on {{ticker}} {{interval}} close={{close}}")
+alertcondition(vixRetractionEvent, title = "VIX positive spike retracted", message = "VIX spike retraction confirmed on {{ticker}} {{interval}}")
+alertcondition(vixExpansion and barstate.isconfirmed, title = "VIX positive expansion", message = "VIX positive expansion on {{ticker}} {{interval}}")
+alertcondition(sweepLow and barstate.isconfirmed, title = "PDL sweep / reclaim", message = "PDL sweep/reclaim on {{ticker}} {{interval}}")
+alertcondition(sweepHigh and barstate.isconfirmed, title = "PDH sweep / reject", message = "PDH sweep/rejection on {{ticker}} {{interval}}")
